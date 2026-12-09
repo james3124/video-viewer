@@ -138,6 +138,7 @@ adapter per site rather than guessing at page shapes:
 | `blogger.com` | Decodes the `video.g` player's bootstrap data into its signed, muxed googlevideo renditions (yt-dlp's Blogger extractor no longer parses that blob). The URLs are IP-bound, so they play directly from the same network. |
 | `gogoanime.fi`, `gogoanime3.co` | Episode pages frame a third-party player. Blogger embeds resolve through the `blogger.com` adapter; other hosts (upbolt, …) are offered as an embed frame. |
 | `hianimes.se` | Episode pages frame zokoanime's player, whose `window.__P` is base64 of an XOR'd JSON blob naming the HLS master and subtitle tracks. The adapter runs the same decode the site's player does, and passes the player frame as Referer so the subtitle CDN answers. |
+| `animekhor.org` | The episode page carries an inline player plus a "Select Video Server" list whose `<option>` values are base64-wrapped iframe snippets. The adapter decodes the list and resolves the primary Dailymotion multi-sub upload through its watch page, yielding the HLS renditions and subtitle tracks; the remaining mirrors are tried in quality order if it fails. |
 
 The `hentaimama.tv` case is worth spelling out because the URL *looks* static:
 `vid` decodes to `https://r2.1hanime.com/<file>.mp4|<exp>|<sig>`, but the CDN
@@ -148,12 +149,32 @@ the player frame must run in a real browser, which is what the embed does.
 | `rule34video.com` | Reads the player data's signed `video_url` tiers (720p/480p/360p), keeps the video page as Referer, and admits only `boomio-cdn.com` for the signed CDN hop. |
 | `sulasokvid.co` | Replays the site's `watch.php` → `video.php` → embed → `POST /api/stream` flow, skipping the ad redirect and intro gate. |
 | `sulasokvids.icu` | Same flow, walking every advertised mirror until one yields a stream. |
+| `sulasok.co` | **Declarative profile** (no bespoke function): the watch page frames `player.sulasok.sh/<site>/<code>`, and `sites_extra.SITES` pins the player's site→CDN table; the universal stage engine's `iframe`/`router` stages return the CDN's HLS renditions. |
 | `vimeo.com` | Rewrites the watch page to `player.vimeo.com/video/<id>`, which still serves formats anonymously. |
 | `tumblr.com` | Reads `og:video` from the canonical `www` embed, then builds native renditions or hands an embedded provider to yt-dlp. |
+| `yespornpleasexxx.com` | **Declarative profile** (no bespoke function): the universal engine's `payload` stage decodes the clean-tube-player `player-x.php?q=<base64>` payload to `<source src>`, keeps the post as the CDN's Referer, and proxies the MP4. |
+| `fpo.xxx` | Reads the KVS player's `flashvars.video_url` tokenized `get_file` link and proxies the same-domain redirect to `videos1.fpo.xxx`; the page's ad iframe is never followed. Videos the site refuses to this server ("not allowed") get a clear refusal instead of an ad creative. |
 
 None of them touch a login or paywall: each one runs the same public code a
 visitor's browser would, just faster. `cryptography` and `wasmtime` are only
 needed by the hanime adapter.
+
+Known ad hosts (adtng, Google ad/video, JuicyAds, MagServ, …) are rejected in
+both the page sniffer and the format list, so an ad iframe can never be served
+as the video you asked for. If a site refuses playback to this server, the
+adapter says so and the page keeps its "Open on site ↗" button.
+
+A host whose stream is reachable from its own page/player markup needs only a
+**declarative profile** (`sites_extra.SITES[host].pipeline`), not a new Python
+function: the universal stage engine runs exactly the named stages. Generate a
+candidate row with `python tools/learn_site.py <url>` and replay a live profile
+with `python tools/learn_site.py <url> --check`; the tool never edits the table
+itself. Structural fixtures live in `tools/fixtures/<host>.json` — scrubbed of
+tokens and third-party tracker URLs, and replayed offline by
+`tools/backend_check.py` on every run. Create one with
+`python tools/learn_site.py <url> --save-fixture`, replay it with
+`--fixture <host>`; `--check <url>` runs the fixture first, then the live page.
+See `Plans/universal-adapter.md` for the stage list and rollout plan.
 
 ### Adapter health checks
 
@@ -226,12 +247,30 @@ python3 tools/ytdlp_corpus.py | head -1     # the full matrix JSON
 
 ### Universal fallback
 
-When yt-dlp and the explicit adapters fail, `universal.py` runs pattern probes
-— meta tags, JSON-LD, HTML5 media tags, player configs, one player frame and
-media anchors — without naming any host. It accepts public mp4/HLS candidates
-only, verifies the top few, and never relaxes the redirect guard. Tune it with
-`VIEWER_UNIVERSAL=0`, `VIEWER_UNIVERSAL_VERIFY=0`,
+When yt-dlp and the explicit adapters fail, `universal.py` runs a fixed
+six-stage pipeline — fetch → unwrap → discover → decode → resolve → verify —
+without naming any host. The decode stage unwraps lazy player frames, nested
+base64/URL payloads, and a player's own site→CDN table; the resolve stage
+expands an HLS master into its renditions. Only public mp4/HLS candidates are
+accepted, the top few are verified, and the redirect guard is never relaxed.
+Tune it with `VIEWER_UNIVERSAL=0`, `VIEWER_UNIVERSAL_VERIFY=0`,
 `VIEWER_UNIVERSAL_TIMEOUT=6`, or `VIEWER_UNIVERSAL_MAX_FETCH=3`.
+
+### Diagnosing a link
+
+`/api/info?url=…` now returns `resolvedBy` (`profile:host`,
+`universal:<stage>`, `site:<host>`, `extra`, `sniff`, or `yt-dlp`). Add
+`&debug=1` to get the exact `trace` of resolver messages for that request —
+the same lines the server logs, without reading the log file. A page with no
+playable formats keeps its verdict for `VIEWER_NOSTREAM_TTL` seconds (default
+300) keyed by host+path, so query-string variants do not each pay for a fresh
+crawl; `fresh=1` bypasses it.
+
+For unregistered hosts only, yt-dlp and the universal engine run concurrently
+(first playable answer wins, `VIEWER_RACE_SECONDS=8`, default on). Measured on
+2026-11-20: 21.1 s → 5.8 s when the stage engine is the one that can answer an
+unknown site, with no regression across the 31-URL corpus. Set `VIEWER_RACE=0`
+to restore the old sequential ladder.
 
 ### Known limits
 

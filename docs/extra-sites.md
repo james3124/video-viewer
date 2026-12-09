@@ -1,10 +1,12 @@
 # Extra-site adapter (`sites_extra.py`)
 
-This is the declarative adapter for **100 hosts** that are neither in the
-project's `_PLAYER_SITES` / `_API_SITES` tables nor matched by any of
-yt-dlp 2026.10.26's 1,755 extractors. The host list was produced by a live
-probe of 247 adult/anime domains on 2026-11-07; parked, default, cam-only and
-redirect-mismatched hosts were excluded.
+This is the declarative adapter for **103 table entries covering 102 hosts**
+that are neither in the project's `_PLAYER_SITES` / `_API_SITES` tables nor
+matched by any of yt-dlp 2026.10.26's 1,755 extractors. The bulk of the host list was produced by
+a live probe of 247 adult/anime domains on 2026-11-07; parked, default,
+cam-only and redirect-mismatched hosts were excluded. Three rows
+(`sulasok.co`, `yespornpleasexxx.com`) were added on 2026-11-20 as universal
+stage profiles — see "Pipeline profiles" below.
 
 ## How it works
 
@@ -31,13 +33,30 @@ page as `Referer`, and are admitted to the media proxy only if they stay on
 the origin host/subdomains. A rule can widen that with
 `allow_domains=(...)`; the default remains deny-by-default.
 
+## Pipeline profiles
+
+A row with a non-empty `pipeline` does not use the classic strategy engine.
+`server.extra_site_extract()` delegates it to `universal.universal_extract()`
+with only the named stages (`STAGES`: `og`, `jsonld`, `html5`,
+`player-config`, `payload`, `iframe`, `router`, `anchor`) and the row's pinned
+`router` table / `referer`. Nothing is discovered by trial and error at play
+time; a profile that finds nothing raises the stage names in its error.
+
+Generate a row with `python tools/learn_site.py <url>` (it writes a stub to
+stdout or `--out`, never into this table), replay it live with
+`python tools/learn_site.py <url> --check`, and record the result in
+`verified` / `fixture`. The two current profiles are `sulasok.co`
+(`("iframe", "router")`) and `yespornpleasexxx.com`
+(`("payload", "html5")`); both replaced bespoke Python adapters on
+2026-11-20 after the stage engine reproduced their formats.
+
 ## Coverage
 
-- **100 hosts** — 52 anime, 48 adult.
-- Strategies: api 1, auto 96, embed 1, meta 1, player 1.
+- **102 hosts** — 52 anime, 50 adult (103 table entries).
+- Strategies: api 1, auto 96, embed 1, meta 1, player 1, **pipeline 2**.
 - Verification: BLOCKED_AUTO 2, LIVE_AUTO 83, VERIFIED 15.
 - `animeworld.ac` is registered as a canonical alias of `animeworld.tv`
-  (101 table entries for 100 sites).
+  (103 table entries for 102 sites).
 
 **Status legend**
 
@@ -57,7 +76,7 @@ The 15 hosts with a discovered video page were re-checked with
 LIVE_AUTO/BLOCKED_AUTO and intentionally have no sample URL, so the checker
 reports SKIP for them, never FAIL.
 
-## The 100
+## The 102
 
 | Host | Kind | Strategy | Status | Verified sample |
 | --- | --- | --- | --- | --- |
@@ -177,10 +196,19 @@ default until a page has been inspected.
 ## Checking
 
 ```bash
-.venv/bin/python tools/adapter_check.py --extra            # all 101 recipes
+.venv/bin/python tools/adapter_check.py --extra            # all 103 entries
 .venv/bin/python tools/adapter_check.py --only hentaicity.com
 .venv/bin/python tools/backend_check.py                   # offline contract tests
+.venv/bin/python tools/fixture_replay.py                  # profile fixtures only
+.venv/bin/python tools/learn_site.py --fixture sulasok.co # one fixture, offline
+.venv/bin/python tools/learn_site.py <url> --check         # fixture, then live page
 ```
+
+A profile's fixture in `tools/fixtures/<host>.json` holds the page/player shape
+with every third-party URL rewritten to `cdn.test` / `site.test`. It is replayed
+by `backend_check.py` on every run (code changes cannot silently break the
+shape), while `--check` against the live page detects the opposite failure: the
+site stopped having that shape.
 
 `--extra` is deliberately separate from the default `--list` matrix, so the
 GitHub Actions adapter matrix keeps its current size. Run the extra pass

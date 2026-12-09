@@ -22,15 +22,32 @@ PIDFILE=${VIEWER_PID:-$STATE/viewer.pid}
 CACHE=${VIEWER_CACHE_DIR:-$STATE/cache}
 mkdir -p "$STATE" "$CACHE"
 
+killed=""
 for d in /proc/[0-9]*; do
   pid=${d#/proc/}
   [ -r "$d/cmdline" ] || continue
   # shellcheck disable=SC2002
   tr '\0' ' ' < "$d/cmdline" 2>/dev/null | grep -q "$APP/server\.py" || continue
   [ "$pid" = "$$" ] && continue
-  if kill "$pid" 2>/dev/null; then echo "stopped $pid"; fi
+  if kill "$pid" 2>/dev/null; then echo "stopped $pid"; killed="$killed $pid"; fi
 done
-sleep 1
+
+# Wait for the old processes to actually exit. Starting the replacement while
+# the previous one is still winding down makes the new server find a live owner
+# in the media cache, so it silently disables caching (`_MEDIA_FOREIGN`).
+tries=0
+while [ -n "$killed" ] && [ "$tries" -lt 10 ]; do
+  alive=0
+  for pid in $killed; do
+    if [ -r "/proc/$pid/cmdline" ] && \
+       tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "$APP/server\.py"; then
+      alive=1
+    fi
+  done
+  [ "$alive" -eq 0 ] && break
+  sleep 1
+  tries=$((tries + 1))
+done
 
 if [ "${1:-}" = "--purge-cache" ]; then
   rm -rf "${CACHE:?}"/* "${CACHE:?}"/.[!.]* 2>/dev/null || true

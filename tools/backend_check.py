@@ -1393,6 +1393,90 @@ def main() -> int:
             mir.shutdown()
             mir.server_close()
 
+        # 10d2 — declarative profiles: a host row pins the universal stages;
+        # no bespoke decoder function is needed for these two proof sites.
+        if server._extra is not None and server._universal is not None:
+            real_fetch = server._fetch_html
+            old_verify = server._universal._VERIFY
+            server._universal._VERIFY = False
+            try:
+                sr = server._extra.rule_for("https://sulasok.co/watch/1/x")
+                yr = server._extra.rule_for("https://yespornpleasexxx.com/post/")
+                check("profile: both proof hosts are declarative rows",
+                      bool(sr and sr.pipeline == ("iframe", "router") and sr.router)
+                      and bool(yr and yr.pipeline == ("payload", "html5"))
+                      and "sulasok.co" not in server._PLAYER_SITES
+                      and "yespornpleasexxx.com" not in server._PLAYER_SITES,
+                      f"{sr and sr.pipeline} / {yr and yr.pipeline}")
+
+                p_tag = ('<video><source type="video/mp4" '
+                         'src="https://cdn.test/profile.mp4?_=1" /></video>')
+                p_q = base64.b64encode(
+                    ("post_id=1&tag=" + urllib.parse.quote(p_tag)).encode()).decode()
+                p_page = ('<html><body><h1>Post</h1><iframe src="about:blank" '
+                          f'data-litespeed-src="https://site.test/player-x.php?q={p_q}">'
+                          '</iframe></body></html>')
+                server._fetch_html = lambda u: (u, p_tag if "player-x.php" in u
+                                                else p_page)
+                got = server.extra_site_extract(
+                    "https://yespornpleasexxx.com/post/", html=p_page)
+                fmts = server.browsable_formats(got or {})
+                check("profile: the ypp row resolves without a bespoke adapter",
+                      bool(got) and got.get("profile") == "yespornpleasexxx.com"
+                      and bool(fmts)
+                      and fmts[0]["url"] == "https://cdn.test/profile.mp4?_=1"
+                      and fmts[0]["needsProxy"] is True,
+                      str([f.get("url") for f in fmts]))
+
+                sk_watch = ('<html><body><h1>Clip</h1><iframe '
+                            'src="https://player.sulasok.sh/sulasok/CODE123">'
+                            '</iframe></body></html>')
+                sk_master = ("#EXTM3U\n"
+                             "#EXT-X-STREAM-INF:BANDWIDTH=1,RESOLUTION=1280x720\n"
+                             "720p/index.m3u8\n"
+                             "#EXT-X-STREAM-INF:BANDWIDTH=2,RESOLUTION=640x360\n"
+                             "360p/index.m3u8\n")
+
+                def sk_fetch(u):
+                    if "player.sulasok.sh" in u:
+                        return (u, "<html>the player frame</html>")
+                    if "master.m3u8" in u:
+                        return (u, sk_master)
+                    return (u, sk_watch)
+
+                server._fetch_html = sk_fetch
+                got = server.extra_site_extract(
+                    "https://sulasok.co/watch/1/x", html=sk_watch)
+                fmts = server.browsable_formats(got or {})
+                check("profile: the sulasok row uses its pinned CDN table",
+                      bool(got) and got.get("profile") == "sulasok.co"
+                      and [f.get("height") for f in fmts[:2]] == [720, 360]
+                      and fmts[0]["url"] ==
+                      "https://cdn.sulasoktv.ph/CODE123/720p/index.m3u8",
+                      f"{got and got.get('extractor_key')} "
+                      f"{[f.get('url') for f in fmts]}")
+
+                stale = "<html><body>no player here</body></html>"
+                server._fetch_html = lambda u: (u, stale)
+                try:
+                    server.extra_site_extract("https://sulasok.co/watch/1/x",
+                                              html=stale)
+                    check("profile: a stale profile says which stages failed",
+                          False, "no raise")
+                except RuntimeError as exc:
+                    check("profile: a stale profile says which stages failed",
+                          "iframe, router" in str(exc), str(exc)[:110])
+            finally:
+                server._fetch_html = real_fetch
+                server._universal._VERIFY = old_verify
+
+        # 10d3 — stored fixtures: every profile must still resolve its
+        # structural page shape offline, without network or live tokens.
+        import fixture_replay
+        for fx_host in fixture_replay.hosts():
+            ok, detail, _info = fixture_replay.replay(fx_host)
+            check(f"fixture: {fx_host} replays its stored shape", ok, detail)
+
         # 10e — hentaimama: post id → admin-ajax mirror → base64 embed → JW
         # Player sources. Mirror 5 is progressive mp4, mirror 3 is the HLS
         # master; the listing page must say so instead of burning yt-dlp's time.
@@ -1738,6 +1822,99 @@ def main() -> int:
             check("universal: JSON-LD no longer offers page URLs as media",
                   urls == ["https://cdn.test/v.mp4"], str(urls))
 
+        # 10d4 — universal stage engine: the shapes that used to need a bespoke
+        # decoder (lazy iframe → base64 payload; a player's own site→CDN
+        # router; an HLS master) must resolve in the universal layer itself.
+        if server._universal is not None:
+            uni = server._universal
+            old_verify = uni._VERIFY
+            uni._VERIFY = False                  # keep this section offline
+            head_ok = lambda *_a, **_k: (200, {"Content-Type": "video/mp4"})
+            try:
+                # -- lazy iframe + base64→urlencoded html payload (ypp shape)
+                ypp_tag = ('<video class="wp-video-shortcode"><source '
+                           'type="video/mp4" src="https://cdn.test/ypp.mp4?_=1" />'
+                           '</video>')
+                ypp_q = base64.b64encode(
+                    ("post_id=1&type=video&tag="
+                     + urllib.parse.quote(ypp_tag)).encode()).decode()
+                ypp_html = ('<!doctype html><html><body><h1>A Post</h1>'
+                            '<iframe src="about:blank" data-litespeed-src="'
+                            f'https://site.test/player-x.php?q={ypp_q}">'
+                            '</iframe></body></html>')
+                fetched = []
+
+                def ypp_fetch(u):
+                    fetched.append(u)
+                    return (u, ypp_tag if "player-x.php" in u else ypp_html)
+
+                got = uni.universal_extract("https://site.test/post/",
+                                            ypp_fetch, head_ok)
+                fmts = (got or {}).get("formats") or []
+                check("universal: a lazy frame's base64 payload becomes a format",
+                      got is not None
+                      and fmts and fmts[0]["url"] == "https://cdn.test/ypp.mp4?_=1"
+                      and fmts[0]["_universal"]["probe"] in ("payload", "html5"),
+                      str([f.get("url") for f in fmts]))
+                check("universal: the lazy frame is the URL that was fetched",
+                      any("player-x.php" in u for u in fetched)
+                      and not any(u == "about:blank" for u in fetched),
+                      str(fetched))
+                check("universal: the page itself is never offered as a file",
+                      all(f["url"].rstrip("/") != "https://site.test/post"
+                          for f in fmts), str([f.get("url") for f in fmts]))
+
+                # -- player router: `if (first === 'alpha') { … = CDN }`
+                router_frame = (
+                    '<html><script>'
+                    'const pathParts = location.pathname.split("/");'
+                    'const first = pathParts[0], code = pathParts[1];'
+                    'let finalSrc = "";'
+                    'if (first === "alpha") { finalSrc = '
+                    '`https://cdn.test/alpha/${code}/master.m3u8`; }'
+                    'else if (first === "beta") { finalSrc = '
+                    '`https://cdn.test/beta/${code}/master.m3u8`; }'
+                    '</script></html>')
+                master = ("#EXTM3U\n"
+                          "#EXT-X-STREAM-INF:BANDWIDTH=900000,"
+                          "RESOLUTION=640x360\n360p/index.m3u8\n"
+                          "#EXT-X-STREAM-INF:BANDWIDTH=2400000,"
+                          "RESOLUTION=1280x720\n720p/index.m3u8\n")
+                watch = ('<html><body><iframe src="https://player.test/'
+                         'alpha/CODE123"></iframe></body></html>')
+
+                def router_fetch(u):
+                    if "player.test" in u:
+                        return (u, router_frame)
+                    if "master.m3u8" in u:
+                        return (u, master)
+                    return (u, watch)
+
+                got = uni.universal_extract("https://site.test/watch/1/a",
+                                            router_fetch, head_ok)
+                fmts = (got or {}).get("formats") or []
+                check("universal: a player router becomes CDN renditions",
+                      got is not None
+                      and got["extractor_key"] == "universal:router"
+                      and [f.get("height") for f in fmts[:2]] == [720, 360]
+                      and fmts[0]["url"] ==
+                      "https://cdn.test/alpha/CODE123/720p/index.m3u8",
+                      f"{got and got.get('extractor_key')} "
+                      f"{[f.get('url') for f in fmts]}")
+                check("universal: the router's master stays as a fallback",
+                      any(f["url"].endswith("/master.m3u8") for f in fmts),
+                      str([f.get("url") for f in fmts]))
+
+                # -- decoders are bounded and refuse non-payloads
+                check("universal: junk is not decoded as base64",
+                      list(uni.decode_payload("!!!!not base64!!!!")) == [],
+                      str(list(uni.decode_payload("!!!!not base64!!!!"))))
+                check("universal: an unknown router placeholder is refused",
+                      uni._router_fill("https://cdn.test/${unknown}/${code}",
+                                       "alpha", "c") is None)
+            finally:
+                uni._VERIFY = old_verify
+
         # 10e2 — rule34video: the signed rendition tiers are already in the
         # player data; yt-dlp stops at them. The adapter publishes them and
         # names the CDN hop it expects, so the media guard stays deny-by-default.
@@ -2018,6 +2195,272 @@ def main() -> int:
             server._JVD_BASE = keep_base
             jvd.shutdown()
             jvd.server_close()
+
+        # 10d4 — animekhor.org: base64 mirror list, Dailymotion canonicalized -
+        def _ak_b64(fragment: str) -> str:
+            return base64.b64encode(fragment.encode()).decode()
+
+        ak_ok = _ak_b64('<iframe src="//ok.ru/videoembed/4242"></iframe>')
+        ak_dm = _ak_b64('<iframe src="https://geo.dailymotion.com/player/'
+                        'x1.html?video=abc123XYZ"></iframe>')
+        ak_page = (
+            '<!doctype html><html><head><title>AK</title></head><body>'
+            '<h1>Swallowed Star Episode 249</h1>'
+            '<div id="pembed"><iframe src="https://geo.dailymotion.com/player/'
+            'x1.html?video=abc123XYZ"></iframe></div>'
+            '<select class="mirror"><option value="">Select Video Server</option>'
+            f'<option value="{ak_ok}">ok.ru</option>'
+            f'<option value="{ak_dm}">VidPlayer</option>'
+            '</select></body></html>')
+
+        real_fetch, real_extract = server._fetch_html, server._extract
+        ak_calls: list[str] = []
+        try:
+            check("animekhor: registered as a player-site adapter",
+                  "animekhor.org" in server._PLAYER_SITES, "")
+
+            def ak_extract(link: str) -> dict:
+                ak_calls.append(link)
+                if "dailymotion" in link:
+                    return {"title": "dm title", "formats": [{
+                        "format_id": "hls-1080", "url": "https://cdn.test/v.m3u8",
+                        "ext": "mp4", "protocol": "m3u8_native", "height": 1080}]}
+                return {"title": "ok title", "formats": [{
+                    "format_id": "ok", "url": "https://cdn.test/ok.mp4",
+                    "ext": "mp4", "protocol": "https", "height": 720}]}
+
+            ep = ("https://animekhor.org/swallowed-star-season-2-episode-249-"
+                  "subtitles-english/")
+            mirrors = server._ak_mirrors(ak_page, ep)
+            check("animekhor: the dropdown's base64 iframes are decoded",
+                  len(mirrors) == 2
+                  and any("ok.ru/videoembed/4242" in link for _, link in mirrors),
+                  str([(label, link[:40]) for label, link in mirrors]))
+
+            server._fetch_html = lambda u: (u, ak_page)
+            server._extract = ak_extract
+            got = server.animekhor_extract(ep)
+            check("animekhor: resolves the Dailymotion mirror first",
+                  ak_calls == ["https://www.dailymotion.com/video/abc123XYZ"],
+                  str(ak_calls))
+            check("animekhor: the page heading becomes the title",
+                  got.get("title") == "Swallowed Star Episode 249",
+                  str(got.get("title")))
+            check("animekhor: formats keep the page as their identity",
+                  (got.get("formats") or [{}])[0].get("protocol") == "m3u8_native"
+                  and got.get("webpage_url") == ep, str(got.get("webpage_url")))
+
+            ak_calls.clear()
+
+            def ak_first_dead(link: str) -> dict:
+                if "dailymotion" in link:
+                    ak_calls.append(link)
+                    raise RuntimeError("blocked")
+                return ak_extract(link)
+
+            server._extract = ak_first_dead
+            got = server.animekhor_extract(ep)
+            check("animekhor: a dead primary falls through to the next mirror",
+                  ak_calls[:1] == ["https://www.dailymotion.com/video/abc123XYZ"]
+                  and ak_calls[-1] == "https://ok.ru/videoembed/4242"
+                  and got["formats"][0]["url"].endswith("ok.mp4"), str(ak_calls))
+
+            server._fetch_html = lambda u: (
+                u, "<html><body><h1>Swallowed Star</h1></body></html>")
+            try:
+                server.animekhor_extract("https://animekhor.org/anime/swallowed-star/")
+                check("animekhor: a series page says so", False, "no raise")
+            except server.NotAVideoPage:
+                check("animekhor: a series page says so", True, "")
+            except Exception as exc:  # noqa: BLE001
+                check("animekhor: a series page says so", False,
+                      f"wrong error: {type(exc).__name__}")
+
+            try:
+                server.animekhor_extract("https://animekhor.org/swallowed-star-episode-249/")
+                check("animekhor: a playerless episode asks for an adapter update",
+                      False, "no raise")
+            except server.NotAVideoPage:
+                check("animekhor: a playerless episode asks for an adapter update",
+                      False, "said NotAVideoPage")
+            except RuntimeError as exc:
+                check("animekhor: a playerless episode asks for an adapter update",
+                      "markup" in str(exc), str(exc)[:80])
+        finally:
+            server._fetch_html = real_fetch
+            server._extract = real_extract
+
+        # 10d4b — fuzz the new decoders: malformed/oversized input must cost
+        # time only, never an exception, an unbounded loop or an ad URL.
+        if server._universal is not None:
+            uni = server._universal
+            junk = ("!!!!", "not base64 at all", "a" * 17, "===", "\x00\x01\x02",
+                    "A" * 5000, "https://cdn.test/x.mp4?token=" + "x" * 2000)
+            try:
+                for bad in junk:
+                    out = list(uni.decode_payload(bad))
+                    if len(out) > 20:
+                        check("fuzz: a payload decoder stays bounded", False,
+                              f"{len(out)} results from {bad[:20]!r}")
+                check("fuzz: malformed payloads do not crash the decoder", True, "")
+            except Exception as exc:  # noqa: BLE001
+                check("fuzz: malformed payloads do not crash the decoder", False,
+                      f"{type(exc).__name__}: {exc}")
+
+            nested = "https://cdn.test/x.mp4"
+            for _ in range(8):
+                nested = base64.b64encode(nested.encode()).decode()
+            check("fuzz: nested payloads are depth-capped",
+                  len(list(uni.decode_payload(nested))) <= 40,
+                  str(len(list(uni.decode_payload(nested)))))
+
+            huge = ('<html><body>' + ('x' * (2_500_000))
+                    + '<iframe data-litespeed-src="https://player.test/x"></iframe>'
+                    + '</body></html>')
+            ctx = uni.Context("https://fuzz.test/watch/1", huge,
+                              time.time() + 6, None, "https://fuzz.test/watch/1")
+            t0 = time.time()
+            for _name, fn in uni.PROBE_REGISTRY:
+                uni.run_probe(_name, fn, ctx)
+            check("fuzz: a 2.5 MB page is bounded and survives every probe",
+                  len(ctx.html) <= uni._PAGE_FETCH_MAX and time.time() - t0 < 6,
+                  f"{len(ctx.html)} bytes in {time.time() - t0:.1f}s")
+
+            cand = uni.Candidate("https://cdn.test/page.html", "direct", "mp4",
+                                 None, "", "og", "https://fuzz.test/watch/1", 90)
+            check("fuzz: an HTML answer is never verified as media",
+                  uni._verify(cand,
+                              lambda *_a, **_k: (200, {"Content-Type": "text/html"}),
+                              time.time() + 2) is None)
+
+        # 10d5 — P3 observability, no-stream cache, opt-in race
+        real_get_info = server.get_info
+
+        def noted_info(u, **_kw):
+            server.note("p3 trace marker")
+            return server.synthetic_info(u, "https://cdn.test/p3.mp4")
+
+        server.get_info = noted_info
+        try:
+            st, _, body = fetch(bport, "/api/info" +
+                                q("https://p3.test/watch/1", debug="1"))
+            resp = json.loads(body) if body else {}
+            check("observability: /api/info names the resolving layer",
+                  st == 200 and resp.get("resolvedBy") == "sniff",
+                  f"st={st} resolvedBy={resp.get('resolvedBy')}")
+            check("observability: ?debug=1 carries the request trace",
+                  any("p3 trace marker" in line for line in resp.get("trace") or []),
+                  str(resp.get("trace"))[:120])
+            st, _, body = fetch(bport, "/api/info" + q("https://p3.test/watch/1"))
+            check("observability: the trace is omitted without debug",
+                  st == 200 and "trace" not in (json.loads(body) if body else {}),
+                  str(st))
+        finally:
+            server.get_info = real_get_info
+
+        calls: list[str] = []
+
+        def no_stream(u, **_kw):
+            calls.append(u)
+            return {"title": None, "extractor_key": "nothing",
+                    "formats": [], "webpage_url": u}
+
+        real_sniff = server._extract_sniffed
+        server._extract_sniffed = no_stream
+        try:
+            base = "https://empty.test/watch/x"
+            server.get_info(base)
+            server.get_info(base + "?utm_source=news")
+            check("nostream: one host+path verdict covers query variants",
+                  len(calls) == 1 and server.STATS.get("nostream", 0) >= 1,
+                  f"probes={len(calls)} stats={server.STATS.get('nostream')}")
+            server.get_info(base + "?utm_source=news", fresh=True)
+            check("nostream: fresh=1 re-probes the page",
+                  len(calls) == 2, f"probes={len(calls)}")
+        finally:
+            server._extract_sniffed = real_sniff
+
+        real_race, real_ext, real_uni = (server.RACE, server._extract,
+                                         server._universal_probe)
+
+        def slow_fail(_u, playlist=False):
+            time.sleep(0.2)
+            raise RuntimeError("yt-dlp lost the race")
+
+        def fast_uni(u):
+            return server.synthetic_info(u, "https://cdn.test/race.mp4")
+
+        server.RACE = True
+        server._extract = slow_fail
+        server._universal_probe = fast_uni
+        try:
+            got = server._extract_raced("https://race.test/v")
+            check("race: the first playable source wins",
+                  got is not None and got.get("extractor_key") == "sniffed"
+                  and server.STATS.get("race", 0) >= 1,
+                  f"{got and got.get('extractor_key')}")
+            got = server._extract_sniffed("https://race.test/v")
+            check("race: opt-in mode is used by the ladder",
+                  got is not None and got.get("extractor_key") == "sniffed",
+                  f"{got and got.get('extractor_key')}")
+        finally:
+            server.RACE, server._extract, server._universal_probe = (
+                real_race, real_ext, real_uni)
+
+        # 10d6 — fpo.xxx: KVS flashvars carry the real video; the site's ad
+        # frame must never become the answer, and an explicit refusal is final.
+        fpo_url = "https://www.fpo.xxx/video/827977/a-video/"
+        fpo_media = ("https://www.fpo.xxx/get_file/15/abc/827000/827977/"
+                     "827977.mp4/?v-acctoken=abc123")
+        fpo_page = (
+            '<html><head><title>A Video - fpo.xxx</title></head><body>'
+            '<script>var flashvars = { video_id: \'827977\', '
+            f"video_title: 'A Video', video_url: '{fpo_media}', "
+            "preview_url: 'https://www.fpo.xxx/preview.jpg' };</script>"
+            '<iframe src="https://a.adtng.com/get/10007077"></iframe>'
+            '</body></html>')
+        check("fpo: registered as a player-site adapter",
+              "fpo.xxx" in server._PLAYER_SITES)
+        got = server.fpo_extract(fpo_url, html=fpo_page)
+        fmts = server.browsable_formats(got or {})
+        check("fpo: flashvars video_url is the format, not the ad",
+              bool(got) and got.get("extractor_key") == "fpo"
+              and len(fmts) == 1 and fmts[0]["url"] == fpo_media
+              and fmts[0]["needsProxy"] is True
+              and fmts[0]["headers"].get("Referer") == fpo_url,
+              str([f.get("url") for f in fmts]))
+        check("fpo: the page title is recovered",
+              bool(got) and got.get("title") == "A Video",
+              str(got and got.get("title")))
+
+        denied = ('<html><body><div class="no-player" style="height:0">'
+                  '</div><iframe src="https://a.adtng.com/get/1"></iframe>'
+                  '</body></html>')
+        try:
+            server.fpo_extract("https://www.fpo.xxx/video/1270440/blocked/",
+                               html=denied)
+            check("fpo: a refusal is decisive", False, "no raise")
+        except server.SiteRefusal as exc:
+            check("fpo: a refusal is decisive",
+                  "not allowed" in str(exc) or "refused" in str(exc),
+                  str(exc)[:100])
+
+        real_fetch = server._fetch_html
+        server._fetch_html = lambda u: (u, fpo_page)
+        try:
+            ads = server.sniff_targets("https://ads.test/page?unique=1")
+            check("sniffer: an ad iframe is never a candidate",
+                  not any("adtng" in u for _k, u in ads), str(ads[:4]))
+        finally:
+            server._fetch_html = real_fetch
+        ad_info = {"formats": [
+            {"format_id": "ad", "url": "https://ht-cdn2.adtng.com/a/video.mp4",
+             "ext": "mp4", "protocol": "https"},
+            {"format_id": "real", "url": fpo_media, "ext": "mp4",
+             "protocol": "https"}]}
+        check("formats: an ad creative is dropped even if a layer reports it",
+              [f["id"] for f in server.browsable_formats(ad_info)] == ["real"],
+              str([f["id"] for f in server.browsable_formats(ad_info)]))
 
         # 10e — /api/merge dl=1 for adapter-resolved HLS → ffmpeg transmux ------
         # The tame Zone doubles as a tiny HLS origin: master.m3u8 with two real
@@ -2838,6 +3281,22 @@ def main() -> int:
                   st == 206 and got == body[:131072]
                   and {0, 1} <= ent.present and ent.total == len(body),
                   f"{st} present={sorted(ent.present)} total={ent.total}")
+
+            # A second live instance owning MEDIA_DIR disables caching
+            # (`_MEDIA_FOREIGN`), so `_media_get` hands back None. The play
+            # route has to stream anyway instead of running cache arithmetic
+            # on that None — that was a 502 on the live server.
+            other = f"http://127.0.0.1:{vport}/fresh.mp4"
+            server._MEDIA_FOREIGN = True
+            try:
+                st, hd, got = fetch(bport, "/api/play" + q(other, proxy="1"),
+                                    {"Range": "bytes=0-65535"})
+                check("media: a foreign cache still streams the file",
+                      st == 206 and got == body[:65536]
+                      and server._media_get(other, "") is None,
+                      f"{st} {got[:50]!r}")
+            finally:
+                server._MEDIA_FOREIGN = False
 
             hits = Vault.hits
             Vault.up = False

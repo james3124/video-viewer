@@ -208,6 +208,11 @@ def note(msg: str) -> None:
         notice.append(msg)
         if len(notice) > 20:
             del notice[:-20]
+    # /api/info?debug=1 taps the same messages the server logs, so a failed
+    # resolution can be diagnosed without reading the log file.
+    lines = getattr(_TRACE, "lines", None)
+    if lines is not None:
+        lines.append(msg)
     print(f"[viewer] {msg}", file=sys.stderr)
 
 
@@ -585,11 +590,17 @@ def _drain_stderr(proc: subprocess.Popen, label: str) -> None:
 
 _MEM: collections.OrderedDict[str, tuple[float, dict]] = collections.OrderedDict()
 _NEG: dict[str, tuple[float, str]] = {}
+# A verdict with no playable formats is reusable across query-string variants
+# of the same video page. Without this, every `?utm_source=…` copy pays for a
+# fresh 15 s crawl just to conclude "no stream" again.
+_NOSTREAM: dict[str, tuple[float, dict]] = {}
+_NOSTREAM_TTL = env_int("VIEWER_NOSTREAM_TTL", default=300)
+_TRACE = threading.local()
 _KEY_LOCKS: dict[str, threading.Lock] = {}
 _LOCK_GUARD = threading.Lock()
 _MEM_LOCK = threading.Lock()
 STATS = {"hit": 0, "disk": 0, "miss": 0, "neg": 0, "refresh": 0, "busy": 0,
-         "universal": 0}
+         "universal": 0, "nostream": 0, "race": 0, "profile": 0}
 _SLOTS = threading.Semaphore(CONCURRENCY) if CONCURRENCY > 0 else None
 
 
@@ -605,6 +616,12 @@ except OSError:
 
 def _key(url: str, playlist: bool = False) -> str:
     return ("P|" if playlist else "|") + url + "|" + _CACHE_STAMP
+
+
+def _nostream_key(url: str) -> str:
+    """Host + path only: tracking queries must not re-probe the same verdict."""
+    parts = urllib.parse.urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}{parts.path}|{_CACHE_STAMP}"
 
 
 def _lock_for(key: str) -> threading.Lock:
@@ -3120,6 +3137,46 @@ _EXTRA_SITES = _extra.SITES if _extra is not None else {}
 _EXTRA_HOSTS = set(_EXTRA_SITES)
 
 
+def profile_site_extract(url: str, rule, html: str | None = None) -> dict | None:
+    """A declarative host profile: run only the universal stages it names.
+
+    The rule is data (see `sites_extra.SiteRule.pipeline`); all decoding and
+    verification lives in the shared stage engine, so adding a host needs no
+    new Python function. A profile that finds nothing says exactly which
+    stages ran instead of silently falling through to a 15 s yt-dlp crawl.
+    """
+    if _universal is None:
+        raise RuntimeError("the universal stage engine is unavailable")
+    info = _universal.universal_extract(
+        url, _fetch_html, _universal_head, html=html,
+        stages=rule.pipeline, router=rule.router or None,
+        referer=rule.referer or None,
+        note=lambda msg: note(f"[{_host_of(url)}] {msg}"))
+    if not info or not info.get("formats"):
+        stages = ", ".join(rule.pipeline)
+        raise RuntimeError(
+            f"{_host_of(url)}: profile stages ({stages}) found no playable "
+            f"source — the player markup or its CDN table changed, so the "
+            f"profile needs updating")
+    expect = (rule.expect or "").lower()
+    exts = {str(f.get("ext") or "").lower() for f in info["formats"]}
+    if expect == "hls" and "m3u8" not in exts:
+        raise RuntimeError(f"{_host_of(url)}: profile expected HLS, "
+                           "got no manifest")
+    if expect == "mp4" and "mp4" not in exts:
+        raise RuntimeError(f"{_host_of(url)}: profile expected an MP4, "
+                           "got no progressive file")
+    for fmt in info["formats"]:
+        if rule.allow_domains:
+            fmt["_redirect_allow"] = tuple(rule.allow_domains)
+    info["webpage_url"] = url
+    info["profile"] = rule.host
+    STATS["profile"] = STATS.get("profile", 0) + 1
+    note(f"{_host_of(url)}: profile {rule.host} → {info.get('extractor_key')} "
+         f"({len(info['formats'])} format(s))")
+    return info
+
+
 def extra_site_extract(url: str, html: str | None = None) -> dict | None:
     """Apply the declarative recipe for a host in sites_extra.SITES."""
     if _extra is None:
@@ -3127,6 +3184,8 @@ def extra_site_extract(url: str, html: str | None = None) -> dict | None:
     rule = _extra.rule_for(url)
     if rule is None:
         return None
+    if rule.pipeline:
+        return profile_site_extract(url, rule, html=html)
     referer = rule.referer or url
     if html is None:
         html = _fetch_text(url, {
@@ -3206,6 +3265,232 @@ def extra_site_extract(url: str, html: str | None = None) -> dict | None:
         f"player markup or API changed, so the extra-site recipe needs updating")
 
 
+# --- animekhor.org --------------------------------------------------------- #
+# WordPress anime site. The episode page carries one inline player plus a
+# "Select Video Server" list whose <option> values are base64-wrapped iframe
+# snippets. The primary mirror is a Dailymotion multi-sub upload; the rest are
+# ok.ru / Rumble / small file hosts. Nothing on the page is a media URL, so the
+# adapter hands the winning embed to yt-dlp.
+_AK_SELECT_RE = re.compile(
+    r"""<select\b[^>]*\bclass=["'][^"']*\bmirror\b[^"']*["'][^>]*>(.*?)</select>""",
+    re.S | re.I)
+_AK_OPTION_RE = re.compile(
+    r"""<option\b[^>]*\bvalue=["']([^"']*)["'][^>]*>(.*?)</option>""", re.S | re.I)
+_AK_IFRAME_RE = re.compile(r"""<iframe\b[^>]*\bsrc=["']([^"']+)["']""", re.I)
+_AK_INLINE_RE = re.compile(
+    r"""\bid=["']pembed["'][^>]*>.*?<iframe\b[^>]*\bsrc=["']([^"']+)["']""",
+    re.S | re.I)
+_AK_EPISODE_RE = re.compile(r"episode[-_ ]?\d", re.I)
+_AK_DM_ID_RE = re.compile(
+    r"""(?:dailymotion\.com/(?:player/[^"']*?[?&]video=|video/|embed/video/)|"""
+    r"""dai\.ly/)([A-Za-z0-9]+)""", re.I)
+_AK_H1_RE = re.compile(r"<h1[^>]*>(.*?)</h1>", re.S | re.I)
+# Hosts worth trying, best first. Dailymotion is the page's primary upload and
+# the only one that reliably answers; nuvorel is the next live file host.
+_AK_MIRROR_ORDER = ("dailymotion.com", "nuvorel.top", "vidara.to", "bysekoze.com",
+                    "abyssplayer.com", "d.tube", "ok.ru", "rumble.com")
+_AK_MIRROR_TRIES = 5
+
+
+def _ak_absolute(src: str, page_url: str) -> str:
+    src = html_unescape(src).strip()
+    if src.startswith("//"):
+        src = "https:" + src
+    return urllib.parse.urljoin(page_url, src)
+
+
+def _ak_mirrors(html: str, page_url: str) -> list[tuple[str, str]]:
+    """The inline player plus every base64-encoded server in the dropdown."""
+    found: list[tuple[str, str]] = []
+
+    def add(label: str, src: str) -> None:
+        link = _ak_absolute(src, page_url)
+        if link.startswith(("http://", "https://")) and all(
+                link != existing for _, existing in found):
+            found.append((label, link))
+
+    inline = _AK_INLINE_RE.search(html)
+    if inline:
+        add("inline", inline.group(1))
+    block = _AK_SELECT_RE.search(html)
+    if block:
+        for value, raw_label in _AK_OPTION_RE.findall(block.group(1)):
+            value = html_unescape(value).strip()
+            label = html_unescape(re.sub(r"<[^>]+>", "", raw_label)).strip()
+            if not value:
+                continue
+            try:
+                fragment = base64.b64decode(
+                    value + "=" * (-len(value) % 4)).decode("utf-8", "replace")
+            except Exception:  # noqa: BLE001 - some options are plain html
+                fragment = value
+            src = _AK_IFRAME_RE.search(fragment)
+            if src:
+                add(label or "mirror", src.group(1))
+    return found
+
+
+def _ak_rank(item: tuple[str, str]) -> tuple[int, str]:
+    _, link = item
+    host = (urllib.parse.urlparse(link).hostname or "").lower()
+    for index, suffix in enumerate(_AK_MIRROR_ORDER):
+        if host == suffix or host.endswith("." + suffix):
+            return index, link
+    return len(_AK_MIRROR_ORDER), link
+
+
+def _ak_canonical(link: str) -> str:
+    """Dailymotion's geo player is not a yt-dlp URL; its watch page is."""
+    match = _AK_DM_ID_RE.search(link)
+    return f"https://www.dailymotion.com/video/{match.group(1)}" if match else link
+
+
+def animekhor_extract(url: str, html: str | None = None) -> dict | None:
+    """animekhor.org: inline player + a base64-wrapped mirror list.
+
+    The page carries no media URL of its own. The first mirror is a Dailymotion
+    multi-sub upload (served through `geo.dailymotion.com/player/…?video=<id>`),
+    and yt-dlp resolves that watch page to the real HLS renditions, subtitle
+    tracks included. Later mirrors are only tried when the first ones fail.
+    """
+    page_url = url
+    if html is None:
+        page = _fetch_html(url)
+        if not page:
+            raise RuntimeError(
+                "animekhor did not serve the page — retry, or open the episode "
+                "on the site")
+        page_url, html = page
+
+    mirrors = _ak_mirrors(html, page_url)
+    if not mirrors:
+        if _AK_EPISODE_RE.search(urllib.parse.urlparse(url).path):
+            raise RuntimeError(
+                "the animekhor episode page carried no player — its markup "
+                "changed, so the adapter needs updating")
+        raise NotAVideoPage(
+            "this is an animekhor series or listing page — open one episode "
+            "link; a listing has no single video to play")
+
+    heading = _AK_H1_RE.search(html)
+    title = None
+    if heading:
+        title = re.sub(r"\s+", " ", html_unescape(
+            re.sub(r"<[^>]+>", "", heading.group(1)))).strip()[:160] or None
+
+    failures: list[str] = []
+    seen: set[str] = set()
+    tried = 0
+    for label, link in sorted(mirrors, key=_ak_rank):
+        target = _ak_canonical(link)
+        if target in seen or tried >= _AK_MIRROR_TRIES:
+            continue
+        seen.add(target)
+        tried += 1
+        host = (urllib.parse.urlparse(target).hostname or "").lower()
+        try:
+            info = _extract(target)
+        except Exception as exc:  # noqa: BLE001 - try the next mirror
+            failures.append(f"{host}: {str(exc)[:110]}")
+            continue
+        if not info or not info.get("formats"):
+            failures.append(f"{host}: no formats")
+            continue
+        info["webpage_url"] = url
+        info["extractor_key"] = "animekhor"
+        if title:
+            info["title"] = title
+        note(f"animekhor: resolved through the {label or host} mirror")
+        return info
+
+    raise RuntimeError(
+        "animekhor's players offered no playable source"
+        + (f" ({'; '.join(failures[:3])})" if failures else "")
+        + " — open the episode on the site instead")
+
+
+# --- fpo.xxx ---------------------------------------------------------------- #
+# KVS tube. A video page either carries `flashvars.video_url` (a tokenized
+# /get_file/ link that 302s to videos1.fpo.xxx) or a `no-player` holder because
+# the site refuses this server. The ad iframe on the same page must never be
+# followed: yt-dlp's generic HTML5MediaEmbed turns it into an ad creative.
+_FPO_VIDEO_ID_RE = re.compile(r"/video/(\d+)/")
+_FPO_URL_RE = re.compile(
+    r"""\b(?:video_url|video_alt_url\d*)\s*:\s*(['"])(https?://[^'"]+)\1""", re.I)
+_FPO_MEDIA_PATH_RE = re.compile(r"\.(?:mp4|m3u8)(?:/|[?#]|$)", re.I)
+_FPO_DENIED_RE = re.compile(
+    r'class=["\'][^"\']*\bno-player\b|You are not allowed to watch', re.I)
+_FPO_FLASHTITLE_RE = re.compile(r"\bvideo_title\s*:\s*(['\"])(.*?)\1", re.S | re.I)
+_FPO_TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.S | re.I)
+
+
+def fpo_extract(url: str, html: str | None = None) -> dict | None:
+    parsed = urllib.parse.urlparse(url)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host.endswith("fpo.xxx"):
+        return None
+    video_id = (_FPO_VIDEO_ID_RE.search(parsed.path) or
+                re.search(r"/embed/(\d+)", parsed.path))
+    if html is None:
+        page = _fetch_html(url)
+        if not page:
+            raise RuntimeError(
+                "fpo.xxx did not serve the page — retry, or open it on the site")
+        final, html = page
+    else:
+        final = url
+
+    source = html or ""
+    if _FPO_DENIED_RE.search(source):
+        raise SiteRefusal(
+            "fpo.xxx refused playback to this server (the embed says "
+            "'You are not allowed to watch this video') — this is usually its "
+            "IP/region or session check, not an adapter bug; open the page in "
+            "your own browser or use a cookies file from a session that can "
+            "watch it")
+
+    candidates = []
+    for _quote, raw in _FPO_URL_RE.findall(source):
+        media = html_unescape(raw.replace("\\/", "/")).strip()
+        if (not _FPO_MEDIA_PATH_RE.search(media)
+                or "_preview." in media.lower()
+                or _is_ad_media_url(media)):
+            continue
+        # A tokenized link is minted for the page request; keep the page as
+        # Referer and proxy the redirect to videos1.fpo.xxx.
+        if media not in candidates:
+            candidates.append(media)
+    if not candidates:
+        if not parsed.path.startswith(("/video/", "/embed/")):
+            raise NotAVideoPage("this is an fpo.xxx listing page — open a "
+                                "/video/<id>/ page")
+        raise RuntimeError(
+            "the fpo.xxx player no longer names a video file — its markup "
+            "changed, so the adapter needs updating")
+
+    title = None
+    match = _FPO_FLASHTITLE_RE.search(source) or _FPO_TITLE_RE.search(source)
+    if match:
+        title = re.sub(r"\s+", " ", html_unescape(
+            match.group(2) if match.lastindex and match.lastindex >= 2
+            else match.group(1) or "")).strip()[:160] or None
+    formats = [{
+        "format_id": f"fpo-{i}",
+        "url": media,
+        "ext": "m3u8" if ".m3u8" in media.lower() else "mp4",
+        "protocol": "m3u8_native" if ".m3u8" in media.lower() else "https",
+        "vcodec": None, "acodec": None,
+        "_sniffed": True,
+        "http_headers": {"User-Agent": DEFAULT_UA, "Referer": final},
+        # The tokenized URL 302s to videos1.fpo.xxx; the default redirect
+        # guard allows that hop because it is the same base domain.
+    } for i, media in enumerate(candidates)]
+    note(f"fpo.xxx: {video_id.group(1) if video_id else 'video'} → "
+         f"{len(formats)} source(s)")
+    return {"title": title, "extractor_key": "fpo", "formats": formats,
+            "webpage_url": final}
+
+
 # Sites whose markup needs decoding by an adapter — a player frame to walk, or
 # (hanime) an API that signs every request. One named function per host.
 _PLAYER_SITES = {"watchhentai.net": watchhentai_extract,
@@ -3215,6 +3500,7 @@ _PLAYER_SITES = {"watchhentai.net": watchhentai_extract,
                  "hentaimama.tv": hentaimama_tv_extract,
                  "rule34video.com": rule34video_extract,
                  "beeg.com": beeg_extract,
+                 "fpo.xxx": fpo_extract,
                  "blogger.com": blogger_extract,
                  "gogoanime.fi": gogoanime_extract,
                  "gogoanime3.co": gogoanime_extract,
@@ -3226,7 +3512,8 @@ _PLAYER_SITES = {"watchhentai.net": watchhentai_extract,
                  "tumblr.com": tumblr_extract,
                  "hanime.tv": hanime_extract,
                  "javhdporn.net": javhdporn_extract,
-                 "bestjavporn.com": javhdporn_extract}
+                 "bestjavporn.com": javhdporn_extract,
+                 "animekhor.org": animekhor_extract}
 
 
 class NotAVideoPage(RuntimeError):
@@ -3236,6 +3523,14 @@ class NotAVideoPage(RuntimeError):
     page-type fact read off the URL/HTML is decisive — no other path in the
     ladder will succeed either, so the resolver can stop and say so instead of
     spending 20+ s proving it again.
+    """
+
+
+class SiteRefusal(RuntimeError):
+    """The site explicitly refused this server (IP, session, age/geo gate).
+
+    Decisive like NotAVideoPage: continuing down the ladder only lets the
+    sniffer follow the page's ad frame and serve an ad creative as "the video".
     """
 
 
@@ -3264,6 +3559,22 @@ PLAYER_HINTS = ("player", "embed", "/e/", "watch", "video", "stream", "play",
                 "jwplayer", "kt_player", "clean-tube", "media", "html5")
 SKIP_HOST_SUFFIX = (".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg",
                     ".woff", ".woff2", ".ico", ".mp3", ".jpg.webp")
+
+# A page's ad iframe is a *page* the sniffer can follow; yt-dlp's generic
+# extractor then happily reports the ad creative as the requested video. These
+# hosts are never the answer, whatever layer found them.
+_AD_MEDIA_HOSTS = ("adtng.com", "googlesyndication.com", "doubleclick.net",
+                   "googleadservices.com", "googletagmanager.com", "juicyads.com",
+                   "magsrv.com", "adnxs.com", "exoclick.com", "trafficjunky.com",
+                   "adsrvr.org", "amazon-adsystem.com")
+
+
+def _is_ad_media_url(url: str) -> bool:
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower().rstrip(".")
+    except Exception:  # noqa: BLE001
+        return False
+    return any(host == ad or host.endswith("." + ad) for ad in _AD_MEDIA_HOSTS)
 
 
 def _fetch_html(url: str) -> tuple[str, str] | None:
@@ -3318,6 +3629,60 @@ def _universal_probe(url: str) -> dict | None:
     return info
 
 
+# The race changes the ladder for *unregistered* hosts only, and only for a
+# single page (not a playlist). Measured on 2026-11-20: no regression across the
+# 31-URL corpus, 21.1 s → 5.8 s when the universal engine is the one that can
+# answer an unknown host. `VIEWER_RACE=0` restores the old sequential ladder.
+RACE = env_bool("VIEWER_RACE", default=True)
+RACE_SECONDS = max(1, min(20, env_int("VIEWER_RACE_SECONDS", default=8)))
+
+
+def _extract_raced(url: str) -> dict | None:
+    """First playable answer from yt-dlp and the universal engine wins."""
+    from concurrent.futures import (ThreadPoolExecutor, TimeoutError as FutureTimeout,
+                                    as_completed)
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="viewer-race")
+    ytdlp = pool.submit(_extract, url, False)
+    universal = pool.submit(_universal_probe, url)
+    try:
+        for future in as_completed((ytdlp, universal), timeout=RACE_SECONDS):
+            try:
+                info = future.result()
+            except Exception:  # noqa: BLE001 - the other side may still answer
+                continue
+            if not info or not browsable_formats(info) or _is_comment_playlist(info):
+                continue
+            (universal if future is ytdlp else ytdlp).cancel()
+            winner = "yt-dlp" if future is ytdlp else "universal"
+            STATS["race"] += 1
+            note(f"race: {winner} answered first for {_host_of(url)}")
+            return info
+    except FutureTimeout:
+        pass
+    finally:
+        # Never wait for a hung extractor: its thread finishes on its own,
+        # while the request gets an answer at the deadline.
+        pool.shutdown(wait=False, cancel_futures=True)
+    return None
+
+
+def _resolved_by(info: dict) -> str:
+    """One short label for the layer that produced an /api/info answer."""
+    profile = info.get("profile")
+    if profile:
+        return f"profile:{profile}"
+    key = str(info.get("extractor_key") or info.get("extractor") or "")
+    if key.startswith("universal:"):
+        return key
+    if key == "sniffed":
+        return "sniff"
+    if key == "extra":
+        return "extra"
+    if key:
+        return f"site:{key}"
+    return "yt-dlp"
+
+
 def sniff_targets(url: str) -> list[tuple[str, str]]:
     """Things worth trying when yt-dlp gives up: media files, player frames, feeds.
 
@@ -3345,6 +3710,8 @@ def sniff_targets(url: str) -> list[tuple[str, str]]:
         if not absolute.startswith(("http://", "https://")) or not host:
             return
         if any(low.endswith(sfx) for sfx in SKIP_HOST_SUFFIX):
+            return
+        if _is_ad_media_url(absolute):
             return
         if not is_private_url(absolute):
             found.append((kind, absolute))
@@ -3486,15 +3853,19 @@ def _extract_sniffed(url: str, playlist: bool = False) -> dict:
                 info = fn(url)
                 if info is not None:
                     return info
-            except NotAVideoPage:
+            except (NotAVideoPage, SiteRefusal):
                 # The adapter read the page and found nothing any other path
-                # could use either; report its verdict now instead of spending
-                # the yt-dlp crawl + sniffer pass re-proving it.
+                # could use either — a listing, or an explicit refusal. Report
+                # it now instead of letting the sniffer crawl the page's ad
+                # frame and hand back an ad creative as the requested video.
                 raise
             except Exception as exc:  # noqa: BLE001
                 # Keep each adapter's diagnosis: the player one says exactly
                 # what changed on that site ("the player frame carried no
                 # source list"), which is the error worth reporting in the end.
+                # Also surface it in ?debug=1: the ladder may later succeed via
+                # yt-dlp/universal and hide a profile that is actually stale.
+                note(f"{_host_of(url)}: {step} adapter failed: {friendly(exc)}")
                 if step == "player":
                     player_error = exc
                 elif step == "extra":
@@ -3502,8 +3873,19 @@ def _extract_sniffed(url: str, playlist: bool = False) -> dict:
                 else:
                     api_error = exc
 
+    # Opt-in race for hosts we know nothing about: yt-dlp's generic crawl costs
+    # 15+ s on tube pages and usually fails, while the stage engine often has
+    # the answer in 2-3 s. Both run once; the first playable answer wins.
+    race = RACE and not playlist and not _known_adapter_host(url)
     try:
-        info = _extract(url, playlist=playlist)
+        if race:
+            info = _extract_raced(url)
+            if info is None:
+                raise RuntimeError(
+                    f"neither yt-dlp nor the universal engine found a playable "
+                    f"format within {RACE_SECONDS}s on {_host_of(url)}")
+        else:
+            info = _extract(url, playlist=playlist)
         # "Succeeded" is not the same as "playable": a comment playlist has to
         # fall through to the ladder below instead of ending the search.
         if not _is_comment_playlist(info):
@@ -3723,6 +4105,10 @@ def get_info(url: str, *, fresh: bool = False, playlist: bool = False) -> dict:
         if neg and neg[0] > now:
             STATS["neg"] += 1
             raise RuntimeError(neg[1])
+        ns = _NOSTREAM.get(_nostream_key(url))
+        if ns and ns[0] > now:
+            STATS["nostream"] += 1
+            return ns[1]
         STATS["miss"] += 1
     else:
         STATS["refresh"] += 1
@@ -3745,11 +4131,28 @@ def get_info(url: str, *, fresh: bool = False, playlist: bool = False) -> dict:
             info = _extract_sniffed(url, playlist=playlist)
         except Exception as exc:  # noqa: BLE001
             _NEG[key] = (time.time() + NEG_TTL, friendly(exc))
+            _NOSTREAM.pop(_nostream_key(url), None)
             raise
         finally:
             if _SLOTS is not None:
                 _SLOTS.release()
 
+        nkey = _nostream_key(url)
+        if not playlist and not browsable_formats(info) and not info.get("embed"):
+            # "No stream" is a fact about the page, not about this exact URL
+            # string. Keep the verdict (so the UI still shows its escape hatch)
+            # without paying for another extraction on every reload.
+            if len(_NOSTREAM) > 512:
+                now2 = time.time()
+                for stale in [k for k, (exp, _) in _NOSTREAM.items()
+                              if exp <= now2][:256]:
+                    _NOSTREAM.pop(stale, None)
+                while len(_NOSTREAM) > 512:
+                    _NOSTREAM.pop(next(iter(_NOSTREAM)))
+            _NOSTREAM[nkey] = (time.time() + _NOSTREAM_TTL, info)
+            STATS["nostream"] += 1
+        else:
+            _NOSTREAM.pop(nkey, None)
         exp = time.time() + CACHE_TTL
         _mem_put(key, exp, info)
         _disk_put(key, exp, info)
@@ -3966,6 +4369,10 @@ def browsable_formats(info: dict) -> list[dict]:
     def push(f: dict) -> None:
         url = f.get("url")
         if not url or not str(url).startswith("http"):
+            return
+        # Last line of defence: an ad frame that got through the sniffer must
+        # never be offered as the video the operator asked for.
+        if _is_ad_media_url(str(url)):
             return
         proto = (f.get("protocol") or "").lower()
         ext = (f.get("ext") or "").lower()
@@ -5473,7 +5880,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_error_json(f"{exc.__class__.__name__}: {friendly(exc)}", 502)
 
     def log_message(self, fmt, *args) -> None:
-        ua = (self.headers.get("User-Agent") or "")[:70]
+        # A request that timed out before its headers arrived has no
+        # `self.headers`; logging the timeout must not raise a second time.
+        ua = (self.headers.get("User-Agent") or "")[:70] if self.headers else ""
         sys.stderr.write("[http] %s | %s\n" % (fmt % args, ua))
 
     # -- API ---------------------------------------------------------------- #
@@ -5518,6 +5927,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _api_info(self, q: dict, head: bool = False) -> None:
         url = q.get("url", "")
+        _TRACE.lines = []            # only this request's notes go into ?debug=1
         if not valid_url(url):
             return self._send_error_json("Only http(s) URLs can be extracted", 400)
         if is_private_url(url):
@@ -5534,12 +5944,16 @@ class Handler(BaseHTTPRequestHandler):
             info = get_info(url, fresh=q.get("fresh") == "1", playlist=PLAYLIST_PROBE)
         except Exception as exc:  # noqa: BLE001
             # Not fatal: the page still tries to play the link directly.
-            return self._send_json({
+            failure = {
                 "ok": True, "url": url, "extractable": False,
+                "resolvedBy": "error",
                 "reason": friendly(exc), "formats": [], "title": None,
                 "duration": None, "thumbnail": None, "subtitles": [],
                 "autoFormatId": None,
-            })
+            }
+            if q.get("debug") == "1":
+                failure["trace"] = list(getattr(_TRACE, "lines", []))
+            return self._send_json(failure)
 
         is_playlist = info.get("_type") == "playlist" or bool(info.get("entries"))
         entries = playlist_entries(info) if is_playlist else []
@@ -5602,6 +6016,7 @@ class Handler(BaseHTTPRequestHandler):
             "thumbnail": info.get("thumbnail"),
             "uploader": info.get("uploader") or info.get("channel"),
             "extractor": info.get("extractor_key") or info.get("extractor"),
+            "resolvedBy": _resolved_by(info),
             "isLive": bool(info.get("is_live")),
             # A site whose own player cannot be reduced to a media URL (a live
             # browser challenge) can still be watched in the embedded player
@@ -5618,6 +6033,8 @@ class Handler(BaseHTTPRequestHandler):
         if is_playlist and entries:
             payload["playlist"] = {"title": info.get("title"), "count": len(entries),
                                    "entries": entries, "index": idx}
+        if q.get("debug") == "1":
+            payload["trace"] = list(getattr(_TRACE, "lines", []))
         self._send_json(payload, cache=self._api_cache())
 
     @staticmethod
@@ -5709,7 +6126,10 @@ class Handler(BaseHTTPRequestHandler):
         if q.get("proxy") != "1":
             return self._redirect(target["url"])
 
-        if MEDIA_CACHE and target["kind"] == "direct":
+        # `_media_get` answers None when another live instance owns MEDIA_DIR
+        # (`_MEDIA_FOREIGN`); in that case stream straight through, never hand
+        # a None entry to the cache.
+        if MEDIA_CACHE and not _MEDIA_FOREIGN and target["kind"] == "direct":
             key_fmt = fmt or str(target.get("id") or "")
             ent = _media_get(src, key_fmt)
             _media_attach(ent, target)
@@ -5745,7 +6165,7 @@ class Handler(BaseHTTPRequestHandler):
         """
         rng = self.headers.get("Range") or ""
         m = re.fullmatch(r"\s*bytes=(\d*)-(\d*)\s*", rng)
-        if not m or not ent.total:
+        if ent is None or not m or not ent.total:
             return False
         total = ent.total
         if m.group(1):
