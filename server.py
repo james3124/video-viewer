@@ -213,7 +213,12 @@ def note(msg: str) -> None:
     lines = getattr(_TRACE, "lines", None)
     if lines is not None:
         lines.append(msg)
-    print(f"[viewer] {msg}", file=sys.stderr)
+    try:
+        print(f"[viewer] {msg}", file=sys.stderr)
+    except OSError:
+        # A server started from a terminal that has since closed must not die
+        # (or drop in-flight responses) just because stderr is gone.
+        pass
 
 
 def ensure_dirs() -> None:
@@ -3507,6 +3512,8 @@ _PLAYER_SITES = {"watchhentai.net": watchhentai_extract,
                  "hianimes.se": hianimes_extract,
                  "zokoanime.video": hianimes_extract,
                  "sulasokvid.co": sulasokvid_extract,
+                 "sulasokvids.co": sulasokvid_extract,
+                 "sulasokvid.icu": sulasokvid_extract,
                  "sulasokvids.icu": sulasokvid_extract,
                  "vimeo.com": vimeo_extract,
                  "tumblr.com": tumblr_extract,
@@ -5883,7 +5890,10 @@ class Handler(BaseHTTPRequestHandler):
         # A request that timed out before its headers arrived has no
         # `self.headers`; logging the timeout must not raise a second time.
         ua = (self.headers.get("User-Agent") or "")[:70] if self.headers else ""
-        sys.stderr.write("[http] %s | %s\n" % (fmt % args, ua))
+        try:
+            sys.stderr.write("[http] %s | %s\n" % (fmt % args, ua))
+        except OSError:
+            pass            # dead stderr must never drop a response
 
     # -- API ---------------------------------------------------------------- #
     def _api_health(self) -> None:
