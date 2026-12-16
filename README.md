@@ -463,16 +463,3 @@ python3 server.py --cookies /path/cookies.txt
   third-party CDN.
 - `/api/*` refuses to proxy itself, and the rate limiter only counts extraction
   calls, so a stream is never cut off mid-playback.
-
-## Project layout
-
-| Path | Purpose |
-| --- | --- |
-| `index.html`, `style.css`, `app.js`, `ytdlp.js`, `config.js` | Static frontend |
-| `server.py` | Backend: yt-dlp, proxy, HLS, cache, WSGI app |
-| `api/*.py` | Vercel serverless wrappers (export `app` and `handler`) |
-| `tools/backend_check.py`, `tools/wsgi_check.py` | Backend self-tests |
-| `tools/site_check.py` | Per-host diagnosis |
-| `vercel.json`, `render.yaml` | Deployment config |
-| `bin/yt-dlp` | Optional vendored binary (git-ignored; pip installs it) |
-| `docs/logo.svg` | Logo and favicon |
